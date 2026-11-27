@@ -40,13 +40,18 @@ Each script asks for that login's own Google Authenticator code.
 ## Fund transfer
 
 ```bash
-python fund_transfer.py --dry-run            # first time: fills the form, never initiates
+python fund_transfer.py --mode manual --csv test_payment.csv --dry-run
+python fund_transfer.py --dry-run            # asks which mode; fills form, never initiates
 python fund_transfer.py                      # asks: saved recipient or sheet
 ```
 
 - Saved recipient: pick from the list printed in the terminal, then type amount and remark.
-- Sheet: columns `Bank Name | Account Number | Account Name | Amount | Remark`.
-  Format Account Number as **Plain text** so leading zeros survive. Bank Name must
-  be spelled exactly as in the portal's dropdown (case doesn't matter).
+- Sheet/CSV: use `Bank Code | Account Number | Account Name | Amount | Remark`
+  or `Bank Name | Account Number | Account Name | Amount | Remark`. Bank codes
+  are looked up in the local `BankCode.csv` file, a headerless `code,bank name`
+  list. Keep that file beside `fund_transfer.py`; codes in it are four digits,
+  so keep Bank Code and Account Number as **Plain text** in spreadsheets to
+  preserve leading zeros. If entering a bank name directly, it must match the
+  portal dropdown (case doesn't matter).
 - Max NPR 20,00,000 per transaction; anything above is rejected before login.
 - Each transfer is read back off the form and needs `yes` before Initiate.

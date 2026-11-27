@@ -10,7 +10,7 @@ Two ways to pick who gets paid:
             one, type the amount and remark. You can repeat without logging in
             again.
   manual    rows come from a Google Sheet (or CSV) with columns
-              Bank Name | Account Number | Account Name | Amount | Remark
+              Bank Code or Bank Name | Account Number | Account Name | Amount | Remark
             you pick which rows to send; each becomes its own transaction.
 
 Every transaction is filled in, read back off the form, and shown to you;
@@ -24,6 +24,7 @@ approver.
   python fund_transfer.py --dry-run           # fill everything, never click Initiate
 """
 
+import csv
 import os
 import re
 import sys
@@ -41,7 +42,8 @@ log = cp.log
 
 MAX_PER_TXN = Decimal("2000000")        # 20 lakh — portal limit per Fund Transfer
 
-SHEET_COLS = ["Bank Name", "Account Number", "Account Name", "Amount", "Remark"]
+TRANSFER_COLS = ["Account Number", "Account Name", "Amount", "Remark"]
+BANK_CODES_FILE = cp.HERE / "BankCode.csv"
 
 # Labels on the "Enter Details Manually" form. Not yet seen — several guesses each.
 ACCT_LABELS = ["Creditor Account Number", "Account Number", "Creditor Account No.", "Account No."]
@@ -86,6 +88,31 @@ def ask_remark() -> str:
 
 # ── Manual mode: the sheet ────────────────────────────────────────────────────
 
+def normalize_bank_code(raw) -> str:
+    code = str(raw or "").strip()
+    if not code.isdigit():
+        raise ValueError(f"bank code '{code}' must be digits only")
+    return code.zfill(4) if len(code) < 4 else code
+
+
+def load_bank_codes(path: Path = BANK_CODES_FILE) -> dict:
+    bank_codes = {}
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        for line_no, row in enumerate(csv.reader(fh), start=1):
+            if not row or not any(cell.strip() for cell in row):
+                continue
+            if len(row) < 2:
+                raise ValueError(f"{path.name}:{line_no} must contain a code and bank name")
+            code = normalize_bank_code(row[0])
+            name = ", ".join(part.strip() for part in row[1:] if part.strip())
+            if not name:
+                raise ValueError(f"{path.name}:{line_no} has no bank name")
+            if code in bank_codes and bank_codes[code].casefold() != name.casefold():
+                raise ValueError(f"{path.name}:{line_no} repeats bank code {code} with a different name")
+            bank_codes[code] = name
+    return bank_codes
+
+
 def load_manual_rows(csv_path) -> list:
     if csv_path:
         rows = cp.read_csv_rows(Path(csv_path).expanduser())
@@ -98,23 +125,40 @@ def load_manual_rows(csv_path) -> list:
     if not rows:
         print("The transfer sheet is empty.")
         sys.exit(1)
-    missing = [c for c in SHEET_COLS if c not in rows[0]]
+    missing = [c for c in TRANSFER_COLS if c not in rows[0]]
+    has_bank_column = "Bank Name" in rows[0] or "Bank Code" in rows[0]
+    if not has_bank_column:
+        missing.append("Bank Name or Bank Code")
     if missing:
         print(f"Sheet is missing column(s): {missing}")
         sys.exit(1)
 
+    bank_codes = load_bank_codes() if "Bank Code" in rows[0] else {}
     transfers = []
     for row in rows:
         bank = str(row.get("Bank Name") or "").strip()
+        code = str(row.get("Bank Code") or "").strip()
         account = str(row.get("Account Number") or "").strip()
         name = str(row.get("Account Name") or "").strip()
-        if not (bank or account or name):
+        if not (bank or code or account or name):
             continue
-        t = {"row_no": row["_row_no"], "bank": bank, "account": account, "name": name,
+        t = {"row_no": row["_row_no"], "bank": bank, "bank_code": code,
+             "account": account, "name": name,
              "remark": str(row.get("Remark") or "").strip(), "amount": None, "problem": None}
         try:
+            if code:
+                normalized_code = normalize_bank_code(code)
+                if normalized_code not in bank_codes:
+                    raise ValueError(f"bank code {normalized_code} was not found in {BANK_CODES_FILE.name}")
+                mapped_bank = bank_codes[normalized_code]
+                if bank and bank.casefold() != mapped_bank.casefold():
+                    raise ValueError(f"bank code {normalized_code} maps to '{mapped_bank}', "
+                                     f"not '{bank}'")
+                bank = mapped_bank
+                t["bank"] = bank
+                t["bank_code"] = normalized_code
             if not bank:
-                raise ValueError("no bank name")
+                raise ValueError("no bank name or bank code")
             if not account.isdigit():
                 raise ValueError(f"account '{account}' must be digits only")
             if not name:
