@@ -7,3 +7,6 @@ runs/
 *.csv
 !BankCode.csv
 __pycache__/
+*.pdf
+.vscode/
+.gitignore

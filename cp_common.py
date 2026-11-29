@@ -422,9 +422,10 @@ log = logging.getLogger("corppay")
 # Everything is resolved relative to THIS folder, so the scripts work no matter
 # which directory you run them from.
 HERE = Path(__file__).resolve().parent
-RUNS_DIR = HERE / "runs"                 # screenshots + last_batch.json
+RUNS_DIR = HERE / "runs"                 # screenshots + salary batch records
 RUNS_DIR.mkdir(exist_ok=True)
-LAST_BATCH = RUNS_DIR / "last_batch.json"
+LAST_BATCH = RUNS_DIR / "last_batch.json"  # legacy path for custom --env use
+SELECTED_ACCOUNT = None
 
 PORTAL_URL = "https://corporatepay.connectips.com/#/login"
 MAX_TOTP_ATTEMPTS = 3
@@ -452,10 +453,45 @@ def load_env(env_name: str):
         path = HERE / env_name
     if not path.exists():
         print(f"Env file not found: {path}")
-        print("Copy .env.example to .env and fill it in.")
+        print("Create the selected account's env file, or pass --env <file>.")
         sys.exit(1)
+    if path.name in (".env.divine", ".env.emiratesgold"):
+        set_account_context(path.name.removeprefix(".env."))
     load_dotenv(path, override=True)
     log.info(f"Loaded credentials file: {path.name}")
+
+
+def set_account_context(account):
+    global LAST_BATCH, SELECTED_ACCOUNT
+    SELECTED_ACCOUNT = account
+    LAST_BATCH = RUNS_DIR / f"last_batch_{account}.json"
+
+
+def choose_account_env(account=None):
+    """Choose one account's env file, prompting unless a profile was specified."""
+    profiles = {
+        "divine": (".env.divine", "Divine Silver"),
+        "emiratesgold": (".env.emiratesgold", "Emirates Gold"),
+    }
+    if account is None:
+        print("Which account do you want to use?")
+        print("  [1] Divine Silver")
+        print("  [2] Emirates Gold")
+        choices = {"1": "divine", "2": "emiratesgold"}
+        while account is None:
+            choice = input("Select account [1/2]: ").strip()
+            account = choices.get(choice)
+            if account is None:
+                print("Please enter 1 or 2.")
+
+    env_name, label = profiles[account]
+    set_account_context(account)
+    env_path = HERE / env_name
+    legacy_path = HERE / ".env"
+    if account == "divine" and not env_path.exists() and legacy_path.exists():
+        print(f"Using the existing .env for {label}; you can rename it to {env_name}.")
+        return str(legacy_path)
+    return str(env_path)
 
 
 def waits() -> list:

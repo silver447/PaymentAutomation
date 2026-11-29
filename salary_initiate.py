@@ -5,8 +5,8 @@ Reads the salary table (Google Sheet or CSV), keeps rows with
 "Salary Cleared" = Y, logs in as the INITIATOR, fills the batch, checks the
 portal's own totals against ours, and clicks Initiate.
 
-It then writes runs/last_batch.json so salary_approve.py can check that the
-batch the approver is about to approve is exactly this one.
+It then writes an account-specific batch record so salary_approve.py can check
+that the batch the approver is about to approve is exactly this one.
 
   python salary_initiate.py --csv test.csv --dry-run   # everything but the click
   python salary_initiate.py                            # for real, from the sheet
@@ -330,6 +330,7 @@ def verify_totals(page, employees):
 
 def save_batch_record(employees, remark: str):
     record = {
+        "account_profile": cp.SELECTED_ACCOUNT,
         "initiated_at": datetime.now().isoformat(timespec="seconds"),
         "remark": remark,
         "count": len(employees),
@@ -400,7 +401,10 @@ def run(employees, remark: str, dry_run: bool):
 def main():
     cp.setup_logging()
     parser = argparse.ArgumentParser(description="CorporatePAY salary payment — initiate")
-    parser.add_argument("--env", default=".env", help="env file in this folder (default .env)")
+    account_group = parser.add_mutually_exclusive_group()
+    account_group.add_argument("--account", choices=["divine", "emiratesgold"],
+                               help="select an account without prompting")
+    account_group.add_argument("--env", help="env file to load without prompting")
     parser.add_argument("--remark", default=None, help='e.g. "Salary Payment Kartik"')
     parser.add_argument("--csv", default=None, help="read a local CSV instead of the Google Sheet")
     parser.add_argument("--dry-run", action="store_true", help="fill everything, do not click Initiate")
@@ -410,7 +414,7 @@ def main():
     print("  CorporatePAY — Salary Payment: INITIATE")
     print("══════════════════════════════════════════\n")
 
-    cp.load_env(args.env)
+    cp.load_env(args.env or cp.choose_account_env(args.account))
     cp.get_creds("initiator")          # fail now, not after the confirmation
 
     if args.csv:

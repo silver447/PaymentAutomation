@@ -718,12 +718,15 @@ def run_approver(done: list):
 def main():
     cp.setup_logging()
     parser = argparse.ArgumentParser(description="CorporatePAY fund transfer — initiate")
-    parser.add_argument("--env", default=".env", help="env file in this folder (default .env)")
+    account_group = parser.add_mutually_exclusive_group()
+    account_group.add_argument("--account", choices=["divine", "emiratesgold"],
+                               help="select an account without prompting")
+    account_group.add_argument("--env", help="env file to load without prompting")
     parser.add_argument("--mode", choices=["existing", "manual"], default=None)
     parser.add_argument("--csv", default=None, help="manual mode: read a CSV instead of the sheet")
     parser.add_argument("--dry-run", action="store_true", help="fill everything, never click Initiate")
     parser.add_argument("--approver-only", action="store_true",
-                        help="skip initiating; just log in as the approver and open Fund Transfer")
+                        help="skip initiating; review all pending fund transfers for approval")
     args = parser.parse_args()
 
     title = "APPROVE" if args.approver_only else "INITIATE + APPROVE"
@@ -731,7 +734,7 @@ def main():
     print(f"  CorporatePAY — Fund Transfer: {title}")
     print("══════════════════════════════════════════\n")
 
-    cp.load_env(args.env)
+    cp.load_env(args.env or cp.choose_account_env(args.account))
     cp.get_creds("initiator")
     cp.get_creds("approver")           # fail now, not after the initiator half
 

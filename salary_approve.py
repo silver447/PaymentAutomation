@@ -2,9 +2,9 @@
 CorporatePAY — Salary Payment, step 2 of 2: APPROVE (approver account)
 ======================================================================
 Logs in as the APPROVER, opens the pending batch's details, and checks them
-against runs/last_batch.json (written by salary_initiate.py): every account
-number and the batch total must be on the details screen. Only then does it
-ask you to type 'approve', and only then does it click Approve.
+against the selected account's batch record (written by salary_initiate.py):
+every account number and the batch total must be on the details screen. Only
+then does it ask you to type 'approve', and only then does it click Approve.
 
 The approver screens were written without seeing them. Wherever the script
 can't find what it expects, it does NOT guess: it asks you to do that one
@@ -33,6 +33,10 @@ def load_batch() -> dict:
         print("Run salary_initiate.py first — the approver checks against its record.")
         sys.exit(1)
     batch = json.loads(cp.LAST_BATCH.read_text())
+    recorded_account = batch.get("account_profile")
+    if recorded_account and cp.SELECTED_ACCOUNT and recorded_account != cp.SELECTED_ACCOUNT:
+        print(f"This batch is for {recorded_account}, not {cp.SELECTED_ACCOUNT}.")
+        sys.exit(1)
     age = datetime.now() - datetime.fromisoformat(batch["initiated_at"])
     if age > timedelta(days=3):
         print(f"The recorded batch was initiated {age.days} days ago — it will have expired.")
@@ -166,7 +170,9 @@ def run(batch: dict, dry_run: bool):
             print("\n  If the portal is now asking for a confirmation, password or OTP,")
             print("  complete it in the browser. Confirm the batch status before closing.")
             input("  Press Enter to close the browser … ")
-            done = cp.LAST_BATCH.with_name(f"batch_{datetime.now():%Y%m%d_%H%M%S}_approved.json")
+            profile = cp.SELECTED_ACCOUNT or "custom"
+            done = cp.LAST_BATCH.with_name(
+                f"batch_{datetime.now():%Y%m%d_%H%M%S}_{profile}_approved.json")
             cp.LAST_BATCH.rename(done)       # so the same batch can't be approved twice
             log.info(f"Batch record archived → {done.name}")
 
@@ -184,7 +190,10 @@ def run(batch: dict, dry_run: bool):
 def main():
     cp.setup_logging()
     parser = argparse.ArgumentParser(description="CorporatePAY salary payment — approve")
-    parser.add_argument("--env", default=".env", help="env file in this folder (default .env)")
+    account_group = parser.add_mutually_exclusive_group()
+    account_group.add_argument("--account", choices=["divine", "emiratesgold"],
+                               help="select an account without prompting")
+    account_group.add_argument("--env", help="env file to load without prompting")
     parser.add_argument("--dry-run", action="store_true", help="verify the batch, never click Approve")
     args = parser.parse_args()
 
@@ -192,7 +201,7 @@ def main():
     print("  CorporatePAY — Salary Payment: APPROVE")
     print("══════════════════════════════════════════\n")
 
-    cp.load_env(args.env)
+    cp.load_env(args.env or cp.choose_account_env(args.account))
     cp.get_creds("approver")
     batch = load_batch()
     show_batch(batch)
