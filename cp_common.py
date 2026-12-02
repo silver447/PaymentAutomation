@@ -432,7 +432,7 @@ MAX_TOTP_ATTEMPTS = 3
 
 # Settle waits in seconds: [after TOTP verify, after bank login, after page nav].
 # Set CP_HEAVY_TRAFFIC=1 in the .env when the portal is slow (festivals etc.).
-REGULAR_MODE = [8, 10, 12]
+REGULAR_MODE = [6, 7, 7]
 HEAVY_TRAFFIC_MODE = [55, 35, 35]
 
 ROLE_PREFIX = {"initiator": "CP_INIT_", "approver": "CP_APPR_"}
@@ -690,21 +690,30 @@ def amount_shown(field):
 
 
 FUND_TRANSFER_ROUTE = "/bank/cips/cips-ft"
+BULK_TRANSFER_ROUTE = "/bank/cips/cips-ftbulk"
 
 
-def open_fund_transfer(page, expect_form: bool = True):
-    """Sidebar: connectIPS (Real-Time) → Fund Transfer, landing on Initiation.
+def _route_re(route: str):
+    # "/bank/cips/cips-ft" must not match "/bank/cips/cips-ftbulk"
+    return re.compile(re.escape(route) + r"(/|$|\?)")
 
-    Everything is scoped to <aside class="sidebar">, so the dashboard's own
-    "connectIPS (Real-Time)" tab and its "Fund Transfer" history rows can't be
-    clicked by mistake. The Fund Transfer link is found by its route
-    (#/bank/cips/cips-ft), which is unique to connectIPS — NCHL-IPS has its own.
+
+def _page_timeout() -> int:
+    return 90_000 if os.getenv("CP_HEAVY_TRAFFIC", "0") == "1" else 30_000
+
+
+def open_cips_page(page, route: str, name: str):
+    """Sidebar: connectIPS (Real-Time) → <name>, found by its exact href.
+
+    Scoped to <aside class="sidebar"> so the dashboard's own links can't be
+    clicked by mistake. Exact href, because "#/bank/cips/cips-ft" (Fund
+    Transfer) is a prefix of "#/bank/cips/cips-ftbulk" (Bulk Transfer).
     """
-    log.info("Navigating to connectIPS (Real-Time) → Fund Transfer …")
+    log.info(f"Navigating to connectIPS (Real-Time) → {name} …")
     sidebar = page.locator("aside.sidebar")
     sidebar.wait_for(timeout=20_000)
 
-    link = sidebar.locator(f'a[href*="{FUND_TRANSFER_ROUTE}"]').first
+    link = sidebar.locator(f'a[href="#{route}"]').first
     if not link.is_visible():
         # Bootstrap collapse toggle; only click it if it's closed, or it collapses
         toggle = sidebar.locator(
@@ -715,16 +724,65 @@ def open_fund_transfer(page, expect_form: bool = True):
         link.wait_for(state="visible", timeout=10_000)
 
     link.click()
-    heavy = os.getenv("CP_HEAVY_TRAFFIC", "0") == "1"
-    timeout = 90_000 if heavy else 30_000
-    if expect_form:                    # initiator: wait for the Initiation form
-        page.wait_for_selector("text=Debtor Information", timeout=timeout)
-    else:                              # approver: the page looks different, wait for the route
-        page.wait_for_url(f"**{FUND_TRANSFER_ROUTE}**", timeout=timeout)
+    page.wait_for_url(_route_re(route), timeout=_page_timeout())
+
+
+def open_fund_transfer(page, expect_form: bool = True):
+    """connectIPS → Fund Transfer. expect_form=False for the approver's list."""
+    open_cips_page(page, FUND_TRANSFER_ROUTE, "Fund Transfer")
+    if expect_form:
+        page.wait_for_selector("text=Debtor Information", timeout=_page_timeout())
+    else:
         page.wait_for_timeout(3000)
     page.wait_for_timeout(1000)
-    if FUND_TRANSFER_ROUTE not in page.url:
-        raise RuntimeError(f"Expected the connectIPS Fund Transfer page, but the URL is {page.url}")
+
+
+def open_bulk_transfer(page, expect_form: bool = True):
+    """connectIPS → Bulk Transfer. expect_form=False when going to the Approve tab."""
+    open_cips_page(page, BULK_TRANSFER_ROUTE, "Bulk Transfer")
+    if expect_form:
+        page.wait_for_selector("text=Batch Information", timeout=_page_timeout())
+    else:
+        page.wait_for_timeout(3000)
+    page.wait_for_timeout(1000)
+
+
+STATEMENT_ROUTE = "/bank/bnk-service/ac-stmt"
+
+
+def get_account_balance(page) -> Decimal:
+    """Bank Service → Account Statement → eye icon → read 'Account Balance'."""
+    log.info("Checking the account balance …")
+    sidebar = page.locator("aside.sidebar")
+    sidebar.wait_for(timeout=20_000)
+    link = sidebar.locator(f'a[href*="{STATEMENT_ROUTE}"]').first
+    if not link.is_visible():
+        toggle = sidebar.locator(
+            'a[data-bs-toggle="collapse"]:has(p.sidebar-title:text-is("Bank Service"))'
+        ).first
+        if toggle.count() == 0:
+            sidebar.get_by_text("Bank Service", exact=True).first.click()
+        elif toggle.get_attribute("aria-expanded") != "true":
+            toggle.click()
+        link.wait_for(state="visible", timeout=10_000)
+    link.click()
+
+    eye = page.locator(".action-icons:has(svg)").first      # the eye in the Action column
+    eye.wait_for(state="visible", timeout=30_000)
+    page.wait_for_timeout(1000)
+    eye.click()
+
+    card = page.locator(".card").filter(has_text="Account Information").first
+    card.wait_for(state="visible", timeout=30_000)
+    page.wait_for_timeout(1000)
+    text = card.inner_text()
+    bal = re.search(r"Account Balance\s*([\d,]+\.\d{2})", text)
+    acct = re.search(r"Account Number\s*(\d{6,})", text)
+    if not bal:
+        raise RuntimeError("Couldn't read the Account Balance on the Account Statement page.")
+    balance = Decimal(bal.group(1).replace(",", ""))
+    log.info(f"Balance of {acct.group(1) if acct else '?'}: {npr(balance)}")
+    return balance
 
 
 DROPDOWN = "whitelabelled-dropdown"     # the portal's react-select class prefix
@@ -736,12 +794,17 @@ def pick_dropdown(page, label: str, match, search: str = "", what: str = "") -> 
     (div#<id> > .whitelabelled-dropdown__control), not <select>; plain
     <select> is handled too. Returns the text shown after choosing."""
     what = what or label
-    lab = page.locator(f'label:text-is("{label}")').first
+    lab = page.locator(f'label:text-is("{label}"):visible').first
     if lab.count() == 0:
         raise RuntimeError(f"Couldn't find the '{label}' label.")
     field_id = lab.get_attribute("for") or ""
-    box = page.locator(f'[id="{field_id}"]').first
-    if not field_id or box.count() == 0:
+    if field_id:
+        box = page.locator(f'[id="{field_id}"]').first
+    else:                       # Bulk Transfer labels have no for= — use the label's form-group
+        box = lab.locator("xpath=..")
+        if box.locator(f".{DROPDOWN}__control").count() == 0 and box.locator("select").count():
+            box = box.locator("select").first
+    if box.count() == 0:
         raise RuntimeError(f"The '{label}' label doesn't point at a field (for='{field_id}').")
 
     if box.evaluate("e => e.tagName.toLowerCase()") == "select":

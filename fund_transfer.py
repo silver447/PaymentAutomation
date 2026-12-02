@@ -54,7 +54,7 @@ REMARK_LABELS = ["Remark", "Remarks"]
 
 # ── Amounts and prompts ───────────────────────────────────────────────────────
 
-def parse_amount(raw) -> Decimal:
+def parse_amount(raw, limit=MAX_PER_TXN) -> Decimal:
     s = str(raw or "").strip().replace(",", "")
     if s.upper().startswith("NPR"):
         s = s[3:].strip()
@@ -66,17 +66,30 @@ def parse_amount(raw) -> Decimal:
         raise ValueError("amount must be more than zero")
     if amount.as_tuple().exponent < -2:
         raise ValueError("more than 2 decimal places")
-    if amount > MAX_PER_TXN:
+    if limit is not None and amount > limit:
         raise ValueError(f"{cp.npr(amount)} is over the 20 lakh limit per transaction")
     return amount
 
 
-def ask_amount() -> Decimal:
+def ask_amount(default=None, balance=None, limit=MAX_PER_TXN) -> Decimal:
+    """Ask for an amount. Enter keeps `default`; warns if it's over `balance`."""
+    cap = f" (max {cp.npr(limit)[4:]})" if limit is not None else ""
+    keep = f" [Enter keeps {cp.npr(default)}]" if default is not None else ""
     while True:
-        try:
-            return parse_amount(input("Amount in NPR (max 20,00,000): "))
-        except ValueError as e:
-            print(f"  ⚠  {e}")
+        raw = input(f"Amount in NPR{cap}{keep}: ").strip()
+        if not raw and default is not None:
+            amount = default
+        else:
+            try:
+                amount = parse_amount(raw, limit)
+            except ValueError as e:
+                print(f"  ⚠  {e}")
+                continue
+        if balance is not None and amount > balance:
+            if input(f"  ⚠  That's more than the balance ({cp.npr(balance)}). "
+                     f"Use it anyway? [y/N]: ").strip().lower() != "y":
+                continue
+        return amount
 
 
 def ask_remark() -> str:
@@ -113,7 +126,7 @@ def load_bank_codes(path: Path = BANK_CODES_FILE) -> dict:
     return bank_codes
 
 
-def load_manual_rows(csv_path) -> list:
+def load_manual_rows(csv_path, limit=MAX_PER_TXN) -> list:
     if csv_path:
         rows = cp.read_csv_rows(Path(csv_path).expanduser())
     else:
@@ -163,7 +176,7 @@ def load_manual_rows(csv_path) -> list:
                 raise ValueError(f"account '{account}' must be digits only")
             if not name:
                 raise ValueError("no account name")
-            t["amount"] = parse_amount(row.get("Amount"))
+            t["amount"] = parse_amount(row.get("Amount"), limit)
         except ValueError as e:
             t["problem"] = str(e)
         transfers.append(t)
@@ -190,7 +203,7 @@ def pick_manual_rows(transfers: list) -> list:
             if t is None or t["problem"]:
                 bad.append(part)
             else:
-                picked.append(t)
+                picked.append(dict(t))      # a copy, so "5,5" gives two independent rows
         if picked and not bad:
             return picked
         print(f"  ⚠  Can't send row(s): {', '.join(bad) or '(none chosen)'}")
@@ -410,6 +423,11 @@ def handle_confirm_popup(page, account: str, amount: Decimal) -> bool:
     return True
 
 
+def balance_line(amount: Decimal, balance: Decimal) -> str:
+    note = "   ⚠ MORE THAN THE BALANCE" if amount > balance else ""
+    return f"Balance: {cp.npr(balance)}{note}"
+
+
 def confirm_and_initiate(page, lines: list, account: str, amount: Decimal, dry_run: bool) -> bool:
     cp.screenshot(page, "transfer_prefill")
     print("\n" + "═" * 72)
@@ -465,6 +483,8 @@ def run_initiator(mode: str, queue: list, dry_run: bool) -> list:
         browser, context, page = _new_page(p)
         try:
             cp.login(page, "initiator", creds)
+            balance = cp.get_account_balance(page)
+            print(f"\n💰 Available balance: {cp.npr(balance)}\n")
 
             if mode == "existing":
                 while True:
@@ -473,14 +493,15 @@ def run_initiator(mode: str, queue: list, dry_run: bool) -> list:
                     r = choose_existing(list_existing(page))
                     if r is None:
                         break
-                    amount, remark = ask_amount(), ask_remark()
+                    amount, remark = ask_amount(balance=balance), ask_remark()
                     tick_recipient(page, r)
                     shown = fill_amount_remark(page, amount, remark)
                     lines = [f"From   : {debtor}  {debtor_name}",
                              f"To     : {r['name']}",
                              f"         {r['account']}  ({r['bank']})",
                              f"Amount : {cp.npr(shown)}",
-                             f"Remark : {remark}"]
+                             f"Remark : {remark}",
+                             balance_line(shown, balance)]
                     if confirm_and_initiate(page, lines, r["account"], shown, dry_run):
                         done.append({"label": f"{r['name']} ({r['account']})  {cp.npr(shown)}",
                                      "account": r["account"], "amount": shown})
@@ -492,13 +513,16 @@ def run_initiator(mode: str, queue: list, dry_run: bool) -> list:
                     cp.open_fund_transfer(page)
                     debtor, debtor_name = cp.select_only_debtor(page)
                     remark = t["remark"] or ask_remark()
+                    print(f"  Sheet amount: {cp.npr(t['amount'])}  |  balance: {cp.npr(balance)}")
+                    t["amount"] = ask_amount(default=t["amount"], balance=balance)
                     bank_shown = fill_manual(page, t)
                     shown = fill_amount_remark(page, t["amount"], remark)
                     lines = [f"From   : {debtor}  {debtor_name}",
                              f"To     : {t['name']}",
                              f"         {t['account']}  ({bank_shown})",
                              f"Amount : {cp.npr(shown)}",
-                             f"Remark : {remark}"]
+                             f"Remark : {remark}",
+                             balance_line(shown, balance)]
                     if confirm_and_initiate(page, lines, t["account"], shown, dry_run):
                         done.append({"label": f"row {t['row_no']}: {t['name']} ({t['account']})  {cp.npr(shown)}",
                                      "account": t["account"], "amount": shown})
@@ -704,6 +728,7 @@ def run_approver(done: list):
             for d in expected:
                 print(f"  ⚠  NOT approved (still pending): {d['label']}")
             print("═" * 72)
+            time.sleep(6)
             log.info("Closing the approver browser …")
             time.sleep(5)
 
@@ -722,7 +747,7 @@ def main():
     account_group.add_argument("--account", choices=["divine", "emiratesgold"],
                                help="select an account without prompting")
     account_group.add_argument("--env", help="env file to load without prompting")
-    parser.add_argument("--mode", choices=["existing", "manual"], default=None)
+    parser.add_argument("--mode", choices=["existing", "manual", "csv"], default=None)
     parser.add_argument("--csv", default=None, help="manual mode: read a CSV instead of the sheet")
     parser.add_argument("--dry-run", action="store_true", help="fill everything, never click Initiate")
     parser.add_argument("--approver-only", action="store_true",
@@ -746,14 +771,28 @@ def main():
     if not mode:
         print("  [1] Saved recipient (choose from the portal's list)")
         print("  [2] New recipient details from the Google Sheet")
-        mode = {"1": "existing", "2": "manual"}.get(input("\nEnter 1 or 2: ").strip())
+        print("  [3] New recipient details from a CSV file")
+        mode = {"1": "existing", "2": "manual", "3": "csv"}.get(input("\nEnter 1, 2 or 3: ").strip())
         if not mode:
             print("Invalid choice.")
             sys.exit(1)
 
     # Manual mode reads and checks the sheet BEFORE logging in, so a bad row
     # or a Google sign-in prompt never interrupts a live portal session.
-    queue = pick_manual_rows(load_manual_rows(args.csv)) if mode == "manual" else []
+    csv_path = args.csv
+    if mode == "csv":
+        default_csv = cp.HERE / "test_payment.csv"
+        while not csv_path:
+            raw = input(f"CSV file [Enter = {default_csv.name}, or drag in another file]: ")
+            raw = raw.strip().strip("'\"").replace("\\ ", " ")
+            path = Path(raw).expanduser() if raw else default_csv
+            if path.is_file():
+                print(f"  Using {path}")
+                csv_path = str(path)
+            else:
+                print(f"  ⚠  File not found: {path}")
+        mode = "manual"              # CSV rows go through the same manual-entry flow
+    queue = pick_manual_rows(load_manual_rows(csv_path)) if mode == "manual" else []
     done = run_initiator(mode, queue, args.dry_run)
 
     if done:
