@@ -241,11 +241,27 @@ def confirm_popup(page, lines: list) -> bool:
     counts. Confirm only if it shows OUR batch and every account validated."""
     total = batch_total(lines)
     confirm_btn = page.get_by_role("button", name="Confirm", exact=True)
-    try:
-        confirm_btn.first.wait_for(state="visible", timeout=20_000)
-    except PWTimeout:
-        raise RuntimeError("The confirmation pop-up didn't appear after Initiate — "
-                           "check the browser for a red validation message.")
+    # try:
+    #     confirm_btn.first.wait_for(state="visible", timeout=20_000)
+    # except PWTimeout:
+    #     raise RuntimeError("The confirmation pop-up didn't appear after Initiate — "
+    #                        "check the browser for a red validation message.")
+        # The portal can be slow to open this pop-up. Look every 2 seconds for up
+    # to 2 minutes, but stop straight away if it shows a red error instead.
+    for attempt in range(1, 61):
+        if confirm_btn.count() and confirm_btn.first.is_visible():
+            break
+        errors = [e.inner_text().strip() for e in page.locator("span.error:visible").all()]
+        errors = [e for e in errors if e and e not in RUNNING_TOTAL_MSGS]
+        if errors:
+            raise RuntimeError(f"The portal showed an error after Initiate: {errors}")
+        if attempt % 5 == 0:
+            log.info(f"Still waiting for the confirmation pop-up … ({attempt * 2}s)")
+        page.wait_for_timeout(2000)
+    else:
+        raise RuntimeError("The confirmation pop-up didn't appear within 2 minutes — "
+                           "check the browser.")
+    log.info("Confirmation pop-up is open")
     modal = page.locator(".modal__content, .modal-content").filter(has=confirm_btn).last
 
     # The portal validates each account; wait until the counts are filled in
