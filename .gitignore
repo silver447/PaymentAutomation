@@ -4,9 +4,9 @@
 credentials.json
 token*.json
 runs/
-*.csv
 !BankCode.csv
 __pycache__/
 *.pdf
 .vscode/
 .gitignore
+.DS_Store
