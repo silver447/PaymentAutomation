@@ -10,3 +10,4 @@ __pycache__/
 .vscode/
 .gitignore
 .DS_Store
+test_payment.csv
