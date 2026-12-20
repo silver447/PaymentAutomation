@@ -11,3 +11,7 @@ __pycache__/
 .gitignore
 .DS_Store
 test_payment.csv
+Salary Sheet Divine.csv
+Salary Sheet Swiss Silver.csv
+accounts.csv
+downloads/

@@ -1,8 +1,9 @@
 """
-CorporatePAY — Bulk Transfer: INITIATE + APPROVE
-================================================
-connectIPS (Real-Time) → Bulk Transfer. One batch, many payment lines, one
-2FA code to approve the lot.
+CorporatePAY — Bulk Transfer / Salary Payment: INITIATE + APPROVE
+=================================================================
+connectIPS (Real-Time) → Bulk Transfer, or → Salary Payment. Both are the
+same batch form: one batch, many payment lines, one 2FA code to approve the
+lot. Choose which at the start (or --payment bulk / --payment salary).
 
 Where the recipients come from (asked at the start, or --source):
   sheet   rows from the Google Sheet in CP_TRANSFER_SHEET_ID
@@ -14,15 +15,19 @@ Amounts over NPR 20,00,000 are split into 20-lakh payment lines to the same
 account (35 lakh → 20 lakh + 15 lakh). Batch Amount and Batch Count are
 worked out from the lines.
 
-Flow: initiator login → account balance → review the batch (you can change
-amounts) → fill Batch Information → add every line → check the portal's list
+Flow: initiator login → account balance → choose where the recipients come
+from → review the batch (you can change amounts) → fill Batch Information → add every line → check the portal's list
 → 'yes' → Initiate → Confirm → approve. If the initiator and approver are the
 same login (Divine Silver), approval happens in the same session on the
 Approve tab; otherwise a fresh browser logs in as the approver.
 
-  python bulk_transfer.py                         # asks account and source
-  python bulk_transfer.py --source csv --csv payments.csv --dry-run
-  python bulk_transfer.py --approver-only         # approve pending bulk batches
+Only failures are screenshotted (in runs/). Anything you download in the
+browser — e.g. the transaction details after approval — is saved to
+downloads/ before the browser closes.
+
+  python bulk_transfer.py                          # asks account, payment type, source
+  python bulk_transfer.py --payment salary --source csv --csv salaries.csv --dry-run
+  python bulk_transfer.py --payment bulk --approver-only   # approve pending batches
 """
 
 import re
@@ -39,7 +44,21 @@ import fund_transfer as ft
 
 log = cp.log
 
-APPROVE_TAB = f'a[href="#{cp.BULK_TRANSFER_ROUTE}/approve"]'
+PAYMENT_TYPES = {
+    "bulk":   {"route": cp.BULK_TRANSFER_ROUTE,  "name": "Bulk Transfer"},
+    "salary": {"route": cp.SALARY_PAYMENT_ROUTE, "name": "Salary Payment"},
+}
+PAYMENT = PAYMENT_TYPES["bulk"]            # set in main()
+
+cp.SUCCESS_SCREENSHOTS = False             # screenshots only when something fails
+
+
+def open_payment_page(page, expect_form: bool = True):
+    cp.open_batch_page(page, PAYMENT["route"], PAYMENT["name"], expect_form)
+
+
+def approve_tab_selector() -> str:
+    return f'a[href="#{PAYMENT["route"]}/approve"]'
 
 
 # ── Building the batch (terminal only) ────────────────────────────────────────
@@ -113,7 +132,7 @@ def show_batch(rows: list, balance: Decimal) -> list:
     lines = split_lines(rows)
     total = batch_total(lines)
     print("\n" + "═" * 96)
-    print("  BULK TRANSFER — REVIEW")
+    print(f"  {PAYMENT['name'].upper()} — REVIEW")
     print("═" * 96)
     for i, t in enumerate(rows, 1):
         parts = len(split_lines([t]))
@@ -282,7 +301,6 @@ def confirm_popup(page, lines: list) -> bool:
         if finished and all(l["account"] in text for l in lines):
             break
         page.wait_for_timeout(1000)
-    cp.screenshot(page, "bulk_confirm_popup")
 
     problems = []
     if cp.npr(total)[4:] not in text:
@@ -340,16 +358,14 @@ def confirm_popup(page, lines: list) -> bool:
     except PWTimeout:
         raise RuntimeError("The pop-up didn't close after Confirm — check the browser.")
     page.wait_for_timeout(2500)
-    cp.screenshot(page, "bulk_confirmed")
     log.info("Batch initiated ✓")
     return True
 
 
 def initiate(page, lines: list, debtor: str, debtor_name: str, dry_run: bool) -> bool:
     total = batch_total(lines)
-    cp.screenshot(page, "bulk_prefill")
     print("\n" + "═" * 72)
-    print("  BULK TRANSFER — READY TO INITIATE")
+    print(f"  {PAYMENT['name'].upper()} — READY TO INITIATE")
     print("═" * 72)
     print(f"  From  : {debtor}  {debtor_name}")
     for i, l in enumerate(lines, 1):
@@ -376,8 +392,8 @@ def initiate(page, lines: list, debtor: str, debtor_name: str, dry_run: bool) ->
 # ── Portal: approval ──────────────────────────────────────────────────────────
 
 def open_approve_list(page):
-    cp.open_bulk_transfer(page, expect_form=False)
-    tab = page.locator(APPROVE_TAB)
+    open_payment_page(page, expect_form=False)
+    tab = page.locator(approve_tab_selector())
     if tab.count() and tab.first.is_visible():
         tab.first.click()
         log.info("Opened the Approve tab")
@@ -413,7 +429,6 @@ def approve(page, lines):
         ft._show_details(text)
         if lines:
             print("  ✓ Matches the batch just initiated (count, total, every account).")
-        cp.screenshot(page, "bulk_approver_details")
         if ft._approve_with_2fa(page):
             approved += 1
             log.info("Approved ✓")
@@ -424,33 +439,76 @@ def approve(page, lines):
             break
 
     print("\n" + "═" * 72)
-    print(f"  {approved} bulk batch(es) approved.")
+    print(f"  {approved} {PAYMENT['name']} batch(es) approved.")
     if lines and not approved:
         expiry = (datetime.now() + timedelta(days=3)).strftime("%A %d %B")
         print(f"  ⚠  The batch is still pending — approve it by {expiry}.")
     print("═" * 72)
+    return approved
+
+
+def offer_download(page, keeper):
+    """Leave the browser open so the transaction details can be downloaded by
+    hand; whatever is downloaded is copied to downloads/ before closing."""
+    print("\n📥 To keep the transaction details, download them in the browser now.")
+    input(f"   Press Enter when you're done (or to skip) … ")
+    page.wait_for_timeout(1000)
+    saved = keeper.save_all()
+    if saved:
+        print(f"   Saved {len(saved)} file(s) to {cp.DOWNLOADS_DIR}")
 
 
 # ── Run ───────────────────────────────────────────────────────────────────────
 
-def run(rows: list, dry_run: bool):
+def choose_rows(args) -> list:
+    """Where the recipients come from — asked after the balance is shown."""
+    source = args.source or ("csv" if args.csv else None)
+    if not source:
+        print("\n  [1] Recipients from the Google Sheet")
+        print("  [2] Recipients from a CSV file")
+        print("  [3] Type recipients in here")
+        while not source:
+            source = {"1": "sheet", "2": "csv", "3": "type"}.get(input("\nEnter 1, 2 or 3: ").strip())
+    if source == "type":
+        return typed_rows()
+    csv_path = (args.csv or ask_csv_path()) if source == "csv" else None
+    rows = ft.pick_manual_rows(ft.load_manual_rows(csv_path, limit=None))
+    for t in rows:
+        if not t["remark"]:
+            print(f"\nRow {t['row_no']} ({t['name']}) has no remark.")
+            t["remark"] = ft.ask_remark()
+    return rows
+
+
+def _new_page(p):
+    """Browser + context + page, with downloads kept (see cp.DownloadKeeper)."""
+    browser = p.chromium.launch(headless=False)
+    context = browser.new_context(accept_downloads=True)
+    keeper = cp.DownloadKeeper(context)
+    page = context.new_page()
+    page.set_default_timeout(30_000)
+    return browser, context, page, keeper
+
+
+def run(args):
     init, appr = cp.get_creds("initiator"), cp.get_creds("approver")
     same_login = init["username"] == appr["username"]
     lines, initiated = None, False
 
     with sync_playwright() as p:
-        browser, context, page = ft._new_page(p)
+        browser, context, page, keeper = _new_page(p)
         try:
             cp.login(page, "initiator", init)
             balance = cp.get_account_balance(page)
             print(f"\n💰 Available balance: {cp.npr(balance)}")
 
+            rows = choose_rows(args)
             lines = review(rows, balance)
             if lines is None:
                 print("Stopped — nothing was filled in.")
                 return
 
-            cp.open_bulk_transfer(page)
+            open_payment_page(page)
             debtor, debtor_name = fill_batch_info(page, batch_total(lines), len(lines))
             running = Decimal("0")
             for i, line in enumerate(lines, 1):
@@ -458,14 +516,16 @@ def run(rows: list, dry_run: bool):
                 add_line(page, i, len(lines), line, running)
             verify_added(page, lines)
 
-            initiated = initiate(page, lines, debtor, debtor_name, dry_run)
+            initiated = initiate(page, lines, debtor, debtor_name, args.dry_run)
             if initiated and same_login:
                 log.info("Initiator and approver are the same login — approving in this session.")
-                approve(page, lines)
+                if approve(page, lines):
+                    offer_download(page, keeper)
         except (PWTimeout, RuntimeError) as e:
             ft._fail(page, e, "bulk_error", [])
             raise
         finally:
+            keeper.save_all()
             context.close()
             browser.close()
 
@@ -476,69 +536,63 @@ def run(rows: list, dry_run: bool):
 def run_approver(lines):
     appr = cp.get_creds("approver")
     with sync_playwright() as p:
-        browser, context, page = ft._new_page(p)
+        browser, context, page, keeper = _new_page(p)
         try:
             cp.login(page, "approver", appr)
-            approve(page, lines)
+            if approve(page, lines):
+                offer_download(page, keeper)
         except (PWTimeout, RuntimeError) as e:
             ft._fail(page, e, "bulk_approver_error", [])
             raise
         finally:
+            keeper.save_all()
             context.close()
             browser.close()
 
 
 def main():
+    global PAYMENT
     cp.setup_logging()
-    parser = argparse.ArgumentParser(description="CorporatePAY bulk transfer — initiate + approve")
+    parser = argparse.ArgumentParser(
+        description="CorporatePAY Bulk Transfer / Salary Payment — initiate + approve")
     account_group = parser.add_mutually_exclusive_group()
     account_group.add_argument("--account", choices=["divine", "emiratesgold"],
                                help="select an account without prompting")
     account_group.add_argument("--env", help="env file to load without prompting")
+    parser.add_argument("--payment", choices=list(PAYMENT_TYPES), default=None,
+                        help="bulk = Bulk Transfer, salary = Salary Payment")
     parser.add_argument("--source", choices=["sheet", "csv", "type"], default=None,
-                        help="where the recipients come from")
+                        help="where the recipients come from (asked after the balance if left out)")
     parser.add_argument("--csv", default=None, help="CSV file (implies --source csv)")
     parser.add_argument("--dry-run", action="store_true",
                         help="fill the whole batch, never click Initiate")
     parser.add_argument("--approver-only", action="store_true",
-                        help="skip initiating; review ALL pending bulk batches for approval")
+                        help="skip initiating; review ALL pending batches of this type for approval")
     args = parser.parse_args()
 
-    title = "APPROVE" if args.approver_only else "INITIATE + APPROVE"
     print("\n══════════════════════════════════════════")
-    print(f"  CorporatePAY — Bulk Transfer: {title}")
+    print("  CorporatePAY — Batch Payments")
     print("══════════════════════════════════════════\n")
 
     cp.load_env(args.env or cp.choose_account_env(args.account))
     cp.get_creds("initiator")
     cp.get_creds("approver")
 
+    kind = args.payment
+    if not kind:
+        print("\nWhich payment?")
+        print("  [1] Bulk Transfer")
+        print("  [2] Salary Payment")
+        while not kind:
+            kind = {"1": "bulk", "2": "salary"}.get(input("Enter 1 or 2: ").strip())
+    PAYMENT = PAYMENT_TYPES[kind]
+    mode = "APPROVE" if args.approver_only else "INITIATE + APPROVE"
+    log.info(f"{PAYMENT['name']} — {mode}")
+
     if args.approver_only:
         run_approver(None)
         return
-
-    source = args.source or ("csv" if args.csv else None)
-    if not source:
-        print("  [1] Recipients from the Google Sheet")
-        print("  [2] Recipients from a CSV file")
-        print("  [3] Type recipients in here")
-        source = {"1": "sheet", "2": "csv", "3": "type"}.get(input("\nEnter 1, 2 or 3: ").strip())
-        if not source:
-            print("Invalid choice.")
-            sys.exit(1)
-
-    # Everything that needs the terminal or Google happens BEFORE login
-    if source == "type":
-        rows = typed_rows()
-    else:
-        csv_path = (args.csv or ask_csv_path()) if source == "csv" else None
-        rows = ft.pick_manual_rows(ft.load_manual_rows(csv_path, limit=None))
-        for t in rows:
-            if not t["remark"]:
-                print(f"\nRow {t['row_no']} ({t['name']}) has no remark.")
-                t["remark"] = ft.ask_remark()
-
-    run(rows, args.dry_run)
+    run(args)
 
 
 if __name__ == "__main__":
