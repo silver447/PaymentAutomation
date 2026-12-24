@@ -32,7 +32,7 @@ MAX_TOTP_ATTEMPTS = 3
 
 # Settle waits in seconds: [after TOTP verify, after bank login, after page nav].
 # Set CP_HEAVY_TRAFFIC=1 in the .env when the portal is slow (festivals etc.).
-REGULAR_MODE = [6, 7, 7]
+REGULAR_MODE = [5, 5, 5]
 HEAVY_TRAFFIC_MODE = [55, 35, 35]
 
 ROLE_PREFIX = {"initiator": "CP_INIT_", "approver": "CP_APPR_"}
